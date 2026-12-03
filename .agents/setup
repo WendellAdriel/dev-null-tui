@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# Installs the Go toolchain and quality tools pinned by go.mod and CI, then downloads modules.
+set -euo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$repo_root"
+
+GOVULNCHECK_VERSION=v1.9.0
+GOHAWK_VERSION=v0.7.2
+go_version="$(awk '$1 == "go" { print $2; exit }' go.mod)"
+lint_version="$(cat .golangci-lint-version)"
+arch="$(dpkg --print-architecture)"
+bin_dir=/usr/local/bin
+
+step() {
+  local name="$1"
+  shift
+  local start=$SECONDS
+  echo "==> $name"
+  "$@"
+  echo "<== $name ($((SECONDS - start))s)"
+}
+
+install_go() {
+  local root=/usr/local/go
+  if [[ "$("$root/bin/go" env GOVERSION 2>/dev/null || true)" == "go$go_version" ]]; then
+    echo "go $go_version already installed"
+  else
+    local tmp
+    tmp="$(mktemp -d)"
+    curl --fail --silent --show-error --location --compressed \
+      --output "$tmp/go.tar.gz" "https://go.dev/dl/go${go_version}.linux-${arch}.tar.gz"
+    sudo rm -rf "$root"
+    sudo tar -C /usr/local -xzf "$tmp/go.tar.gz"
+    rm -rf "$tmp"
+  fi
+  sudo ln -sf "$root/bin/go" "$root/bin/gofmt" "$bin_dir/"
+}
+
+install_golangci_lint() {
+  if [[ "$(golangci-lint version --short 2>/dev/null || true)" == "$lint_version" ]]; then
+    echo "golangci-lint $lint_version already installed"
+    return
+  fi
+  local tmp archive base
+  tmp="$(mktemp -d)"
+  archive="golangci-lint-${lint_version}-linux-${arch}.tar.gz"
+  base="https://github.com/golangci/golangci-lint/releases/download/v${lint_version}"
+  (
+    cd "$tmp"
+    curl --fail --silent --show-error --location --compressed --output "$archive" "$base/$archive"
+    curl --fail --silent --show-error --location --compressed --output checksums.txt \
+      "$base/golangci-lint-${lint_version}-checksums.txt"
+    grep "  $archive$" checksums.txt | sha256sum --check --strict
+    tar -xzf "$archive"
+  )
+  sudo install -m 0755 "$tmp/golangci-lint-${lint_version}-linux-${arch}/golangci-lint" "$bin_dir/golangci-lint"
+  rm -rf "$tmp"
+}
+
+install_go_tool() {
+  local name="$1" module="$2" version="$3"
+  local gobin
+  gobin="$(go env GOPATH)/bin"
+  if [[ -x "$gobin/$name" ]] && go version -m "$gobin/$name" | grep -q "^[[:space:]]*mod[[:space:]].*[[:space:]]$version[[:space:]]"; then
+    echo "$name $version already installed"
+  else
+    GOBIN="$gobin" go install "$module@$version"
+  fi
+  sudo ln -sf "$gobin/$name" "$bin_dir/$name"
+}
+
+step "Go $go_version" install_go
+step "golangci-lint $lint_version" install_golangci_lint
+step "govulncheck $GOVULNCHECK_VERSION" install_go_tool govulncheck golang.org/x/vuln/cmd/govulncheck "$GOVULNCHECK_VERSION"
+step "gohawk $GOHAWK_VERSION" install_go_tool gohawk github.com/kojah/gohawk "$GOHAWK_VERSION"
+step "Go modules" go mod download
+step "Warm build cache" go build ./...
